@@ -1,0 +1,7 @@
+name = "Cash Control"
+version = "0.1.27"
+description = "Give each opted-in single-player map its own wallet and starting cash."
+loader = "4.0.1"
+game = ["25c710534b58"]
+needs = ["cash_control.dll"]
+events = []
