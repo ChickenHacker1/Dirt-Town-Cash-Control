@@ -6,6 +6,6 @@ if not exist "build\imgui" mkdir "build\imgui"
 set "IMGUI=vendor\imgui"
 set CFG=/I"%IMGUI%" /DIMGUI_USER_CONFIG="\"imconfig_game.h\""
 cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 %CFG% /c /Fo"build\imgui\\" "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" || exit /b 1
-cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /I"%SDK%" %CFG% /Fo"build\\" /LD mod.cpp editor.cpp wallets.cpp framework\session_log.cpp build\imgui\*.obj /link /OUT:package\cash_control\cash_control.dll /IMPLIB:build\cash_control.lib || exit /b 1
+cl /nologo /std:c++17 /EHsc /O2 /MT /utf-8 /I"%SDK%" %CFG% /Fo"build\\" /LD mod.cpp editor.cpp new_save.cpp wallets.cpp framework\session_log.cpp build\imgui\*.obj /link /OUT:package\cash_control\cash_control.dll /IMPLIB:build\cash_control.lib || exit /b 1
 copy /Y "%IMGUI%\LICENSE.txt" package\cash_control\IMGUI-LICENSE.txt >nul || exit /b 1
 popd

@@ -4,6 +4,7 @@
 #include <modloader.h>
 
 #include "editor.hpp"
+#include "new_save.hpp"
 #include "wallets.hpp"
 #include "package/cash_control/cash_control_api.h"
 #include "framework/session_log.hpp"
@@ -17,6 +18,8 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #pragma comment(lib, "User32.lib")
 
@@ -27,12 +30,20 @@ constexpr char mod_id[] = "cash_control";
 constexpr uintptr_t money_offset = 0x10FE8;
 constexpr uint32_t profile_directory_rva = 0x797040;
 constexpr size_t max_native_payload = 8 * 1024 * 1024;
+constexpr uintptr_t loaded_strings_offset = 0x3A8;
+constexpr uintptr_t collected_strings_offset = 0x3C8;
+constexpr uint32_t append_string_rva = 0x1BBBA00;
 
 struct NativeString { const char* data; size_t size; char small[16]; };
+struct NativeRange { uintptr_t first, end, capacity; };
+static_assert(sizeof(NativeString) == 0x20 && sizeof(NativeRange) == 0x18);
 using Run = int (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                     uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                     uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 using LoadSite = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+using ApplySave = void (*)(uintptr_t, uintptr_t, uintptr_t, float, uintptr_t);
+using CollectSave = bool (*)(uintptr_t, uintptr_t, uintptr_t);
+using AppendString = void (*)(NativeRange*, const NativeString*);
 using LoadCredits = double (*)();
 using ProfileDirectory = const NativeString* (*)();
 using WriteProfile = bool (*)(const NativeString*, const char*, size_t);
@@ -40,10 +51,14 @@ using WriteBytes = size_t (*)(const void*, size_t, size_t, void*);
 
 void* original_run[2];
 void* original_site;
+void* original_apply;
+void* original_collect[2];
 void* original_credits;
 void* original_write;
 void* original_bytes;
 ProfileDirectory profile_directory;
+AppendString append_string;
+bool save_records_ready;
 bool use_vehicle_groups = true;
 std::atomic<bool> installed{false};
 
@@ -54,6 +69,9 @@ struct Session {
     fs::path profile_file;
     std::string key;
     std::optional<double> saved_balance;
+    std::optional<cash_control::SaveCash> save_cash;
+    bool fresh = false;
+    bool restore_failed = false;
 };
 thread_local Session* session;
 
@@ -123,27 +141,113 @@ int run_site(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, ui
 }
 
 void load_site(uintptr_t site, uintptr_t settings, uintptr_t source, uintptr_t progress) {
-    reinterpret_cast<LoadSite>(original_site)(site, settings, source, progress);
     if (installed && session) {
+        auto selection = save_records_ready ? cash_control::take_new_save_cash() : std::nullopt;
         *session = {};
         session->site = site;
+        session->fresh = selection.has_value();
+        session->save_cash = std::move(selection);
+    }
+    reinterpret_cast<LoadSite>(original_site)(site, settings, source, progress);
+    if (installed && session) {
+        session->fresh = false;
         if (manageable_site(site)) session->mode = Mode::loading;
     }
+}
+
+void apply_save(uintptr_t site, uintptr_t state, uintptr_t overlay, float scale, uintptr_t origin) {
+    const auto apply = reinterpret_cast<ApplySave>(original_apply);
+    if (!installed || !save_records_ready || !session || session->site != site || !manageable_site(site)) {
+        apply(site, state, overlay, scale, origin);
+        return;
+    }
+    auto& range = *reinterpret_cast<NativeRange*>(state + loaded_strings_offset);
+    std::vector<NativeString> game_rows;
+    bool filtered = false;
+    try {
+        if (range.end < range.first || range.capacity < range.end ||
+            (range.end - range.first) % sizeof(NativeString) != 0 ||
+            (range.end - range.first) / sizeof(NativeString) > 65'536)
+            throw std::runtime_error("Invalid native save strings");
+        std::optional<cash_control::SaveCash> restored;
+        const auto* rows = reinterpret_cast<const NativeString*>(range.first);
+        const auto count = (range.end - range.first) / sizeof(NativeString);
+        game_rows.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const std::string_view record(rows[i].data, rows[i].size);
+            if (record.substr(0, cash_control::save_cash_prefix.size()) != cash_control::save_cash_prefix) {
+                game_rows.push_back(rows[i]);
+                continue;
+            }
+            filtered = true;
+            if (session->fresh || session->restore_failed) continue;
+            try {
+                if (restored) throw std::runtime_error("Duplicate save cash settings");
+                restored = cash_control::decode_save_cash(record);
+            } catch (const std::exception& error) {
+                session->restore_failed = true;
+                framework::log(LogLevel::error, "cash", "%s", error.what());
+            }
+        }
+        if (!session->fresh) session->save_cash = std::move(restored);
+    } catch (const std::exception& error) {
+        session->restore_failed = true;
+        framework::log(LogLevel::error, "cash", "Could not restore the save's cash account: %s", error.what());
+    }
+    if (!filtered) {
+        apply(site, state, overlay, scale, origin);
+        return;
+    }
+    const auto first = reinterpret_cast<uintptr_t>(game_rows.data());
+    const auto end = first + game_rows.size() * sizeof(NativeString);
+    struct RestoreRange {
+        NativeRange& current;
+        NativeRange original;
+        ~RestoreRange() { current = original; }
+    } restore{range, range};
+    range = {first, end, end};
+    apply(site, state, overlay, scale, origin);
+}
+
+template<size_t index>
+bool collect_save(uintptr_t site, uintptr_t path, uintptr_t state) {
+    const bool result = reinterpret_cast<CollectSave>(original_collect[index])(site, path, state);
+    if (!result || !installed || !save_records_ready || !session || session->site != site || !manageable_site(site))
+        return result;
+    if (session->restore_failed) return false;
+    if (session->save_cash) {
+        if (session->mode == Mode::failed) return false;
+        try {
+            const auto record = cash_control::encode_save_cash(*session->save_cash);
+            const NativeString row{record.data(), record.size(), {}};
+            append_string(reinterpret_cast<NativeRange*>(state + collected_strings_offset), &row);
+        } catch (const std::exception& error) {
+            framework::log(LogLevel::error, "cash", "Could not write the save's cash settings: %s", error.what());
+            return false;
+        }
+    }
+    return true;
 }
 
 double load_credits() {
     const double legacy = reinterpret_cast<LoadCredits>(original_credits)();
     if (!installed || !session || session->mode != Mode::loading) return legacy;
-    fs::path root, local_map;
-    cash_control::MapCash map_cash;
-    try {
-        root = pricing_site::local_root();
-        local_map = cash_control::cash_map_path(pricing_site::native_filename(session->site), root);
-        map_cash = cash_control::read_map_cash(local_map);
-    } catch (const std::exception& error) {
-        framework::log(LogLevel::warning, "cash", "Could not read the map's cash settings: %s", error.what());
+    if (session->restore_failed) {
+        session->mode = Mode::failed;
+        return 0;
     }
-    if (!map_cash.enabled) {
+    fs::path local_map;
+    cash_control::MapCash map_cash;
+    const auto root = pricing_site::local_root();
+    if (!session->save_cash) {
+        try {
+            local_map = cash_control::cash_map_path(pricing_site::native_filename(session->site), root);
+            map_cash = cash_control::read_map_cash(local_map);
+        } catch (const std::exception& error) {
+            framework::log(LogLevel::warning, "cash", "Could not read the map's cash settings: %s", error.what());
+        }
+    }
+    if (!(session->save_cash ? session->save_cash->isolated() : map_cash.enabled)) {
         session->mode = Mode::unmanaged;
         return legacy;
     }
@@ -153,6 +257,15 @@ double load_credits() {
             !fs::equivalent(player.parent_path().parent_path(), root))
             throw std::runtime_error("Could not identify this game's player profile");
         session->profile_file = player / L"owned.toml";
+        const ProfileLock lock(session->profile_file);
+        if (const auto& cash = session->save_cash) {
+            session->key = "save/" + cash->wallet_id;
+            session->saved_balance = cash_control::read_cash(session->profile_file).balance(session->key);
+            session->mode = Mode::active;
+            // Only commit the new wallet when the game saves the profile. The terrain record can
+            // supply its seed if it was written before the profile or this is another profile.
+            return session->saved_balance.value_or(cash->starting_cash);
+        }
         if constexpr (framework::release_features::linked_maps) {
             auto vehicle_group = use_vehicle_groups && map_cash.group.empty()
                 ? cash_control::vehicle_cash_group(session->site) : std::string{};
@@ -165,7 +278,6 @@ double load_credits() {
         } else {
             session->key = cash_control::wallet_key(local_map, {});
         }
-        const ProfileLock lock(session->profile_file);
         const double balance = cash_control::open_wallet(session->profile_file, session->key, local_map, map_cash.starting_cash);
         session->saved_balance = balance;
         session->mode = Mode::active;
@@ -273,6 +385,17 @@ bool initialize(const MLApi& api) {
         api.HookCall(mod_id, 0x846CA5, 0x1956C50, reinterpret_cast<void*>(&write_scoped_bytes), &original_bytes);
     return installed;
 }
+
+bool initialize_save_settings(const MLApi& api) {
+    constexpr uint8_t append_signature[]{0x41,0x57,0x41,0x56,0x57,0x56,0x53,0x48,0x83,0xEC,0x30,0x48,0x8B,0x71,0x08};
+    if (std::memcmp(api.game + append_string_rva, append_signature, sizeof append_signature)) return false;
+    append_string = reinterpret_cast<AppendString>(api.game + append_string_rva);
+    save_records_ready = api.HookCall(mod_id, 0xF71224, 0x1092A30, reinterpret_cast<void*>(&apply_save), &original_apply) &&
+        api.HookCall(mod_id, 0x1090DCA, 0x108BBA0, reinterpret_cast<void*>(&collect_save<0>), &original_collect[0]) &&
+        api.HookCall(mod_id, 0x10914A3, 0x108BBA0, reinterpret_cast<void*>(&collect_save<1>), &original_collect[1]);
+    if (save_records_ready) cash_control::enable_new_save_settings();
+    return save_records_ready;
+}
 } // namespace
 
 extern "C" __declspec(dllexport) const CCCashApi* CCGetCashApi(uint32_t version) {
@@ -295,9 +418,11 @@ extern "C" __declspec(dllexport) int32_t CCGetRegisterGroup(const wchar_t* map, 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         if (const auto* api = MLBind(); api && native_build::supported(*api)) {
-            framework::start_session_log(*api, mod_id, "0.1.27");
+            framework::start_session_log(*api, mod_id, "0.2.10");
             if (!initialize(*api)) framework::log(LogLevel::error, "startup", "Required cash hooks are unavailable");
             else {
+                if (!initialize_save_settings(*api))
+                    framework::log(LogLevel::error, "startup", "New Save cash settings hooks are unavailable");
                 if (!cash_control::initialize_editor(*api, use_vehicle_groups))
                     framework::log(LogLevel::error, "startup", "Cash Control editor hooks are unavailable");
                 if constexpr (framework::release_features::linked_maps) {

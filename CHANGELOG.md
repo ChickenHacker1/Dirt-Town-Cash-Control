@@ -1,5 +1,19 @@
 # Cash Control changelog
 
+## 0.2.10
+
+- Cash Control registers its settings with the independent **Dirt Town Shared GUI** runtime. Install that mod to configure new cash accounts from **New Save Settings**.
+
+## 0.2.9
+
+- The shared **New Save Settings** window supports tooltips for Paid Vehicles and scrolls when its settings reach the available height.
+
+## 0.2.8
+
+- Choose a global or isolated cash account when creating a single-player save. An isolated account starts with the player-selected amount and has its own balance, even when the site already has other isolated saves.
+- The new-save dialog prefills Cash Control defaults from local and Workshop maps. Continuing a save restores its chosen account and balance. Older saves continue to use their map's cash configuration and existing wallet.
+- Any participating mod can host **New Save Settings** through the shared Dirt Town GUI library. With several compatible mods installed, their settings appear in one dialog with shared **Cancel** and **Start New Save** buttons.
+
 ## 0.2.7 (staging)
 
 - Introduced profile-backed wallets for single-player maps and named map groups. New wallets started at zero. Paid Vehicles could reuse its ownership groups for cash sharing and charge purchases or credit sales against the active wallet.

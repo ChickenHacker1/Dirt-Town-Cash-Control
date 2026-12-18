@@ -1,14 +1,25 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <array>
 #include <cassert>
 #include <fstream>
 #include <iterator>
+#include "../../../shared-gui/new_save.hpp"
 #include "../mod.cpp"
+#include "../new_save.cpp"
+
+extern "C" __declspec(dllexport) const DTNewSaveRuntime* DTGetNewSaveRuntime(uint32_t version) {
+    namespace panel = framework::gui::new_save;
+    return panel::detail::installed && version == DT_NEW_SAVE_RUNTIME_V1 ? &panel::detail::runtime : nullptr;
+}
 
 namespace {
 constexpr std::string_view stock = "start = 1\ncredits = 4500.25\nclasses = ['native', 'paid_vehicles:group1:x:dozer:1']\n";
 fs::path player;
 std::string player_utf8, staged;
 bool reject_write;
+std::optional<std::string> terrain_record;
+std::string collected_record;
 
 void write_text(const fs::path& file, std::string_view data) {
     std::ofstream stream(file, std::ios::binary | std::ios::trunc);
@@ -55,6 +66,298 @@ struct TestSite {
         cash() = load_credits();
     }
 };
+
+void test_new_save(const fs::path& workshop, const fs::path& ordinary_map, const NativeString& destination) {
+    namespace panel = framework::gui::new_save;
+    namespace setup = panel::detail;
+    using setup::Command;
+    const auto* cash = &cash_control::cash_provider;
+    struct RegisterRow { const wchar_t* text; size_t length; wchar_t storage[8]; uint64_t extra; };
+    static_assert(sizeof(RegisterRow) == 0x28);
+    const auto first = workshop.native(), second = ordinary_map.native();
+    const std::array<RegisterRow, 2> rows{{{first.c_str(), first.size(), {}, 0}, {second.c_str(), second.size(), {}, 0}}};
+    const std::array<const RegisterRow*, 2> paths{rows.data(), rows.data() + rows.size()};
+
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = {1200, 840};
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    MLApi loader{};
+    loader.ImGui = +[](MLImGui* gui) {
+        gui->context = ImGui::GetCurrentContext();
+        ImGui::GetAllocatorFunctions(&gui->alloc, &gui->free, &gui->user);
+        return 1;
+    };
+    setup::loader = &loader;
+    setup::installed = true;
+    setup::runtime_id = "shared_gui_fixture";
+    cash_control::enable_new_save_settings();
+    setup::discover_sections(); // Discover the registration export from this executable.
+    assert(setup::registered.size() == 1 && setup::registered.front().provider == cash);
+    setup::original_resolve[0] = reinterpret_cast<void*>(+[](Command* out, uintptr_t, Command* input) {
+        out->action = input->action;
+        out->row = input->row;
+        return out;
+    });
+    setup::original_menu = reinterpret_cast<void*>(+[](Command* out, uintptr_t, uintptr_t, uintptr_t, uintptr_t a,
+                                                         uintptr_t b, uintptr_t) {
+        Command input{};
+        input.action = static_cast<unsigned>(a);
+        input.row = b;
+        input.text = input.storage;
+        return setup::resolve_action<0>(out, 0, &input);
+    });
+    const auto draw = [&](unsigned action = 0, size_t row = 0, std::string* rendered = nullptr) {
+        ImGui::NewFrame();
+        if (rendered) ImGui::LogToBuffer();
+        Command out{};
+        assert(setup::draw_menu(&out, 0, reinterpret_cast<uintptr_t>(&paths), 0, action, row, 0) == &out);
+        if (rendered) {
+            *rendered = ImGui::GetCurrentContext()->LogBuffer.c_str();
+            ImGui::LogFinish();
+        }
+        ImGui::Render();
+        return out.action;
+    };
+    const auto click_start = [&] {
+        draw();
+        const auto* popup = ImGui::FindWindowByName("##dt_new_save");
+        assert(popup && popup->Active);
+        const float x = popup->DC.CursorStartPos.x + ImGui::CalcTextSize("Cancel").x + 27.f;
+        const float y = popup->DC.CursorMaxPos.y - ImGui::GetFrameHeight() * 0.5f;
+        io.AddMousePosEvent(x, y);
+        draw();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        draw();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        return draw();
+    };
+    const auto cash_settings = []() -> cash_control::CashDraft& {
+        assert(setup::draft && !setup::draft->sections.empty());
+        for (const auto& section : setup::draft->sections) {
+            if (section.provider == &cash_control::cash_provider)
+                return *static_cast<cash_control::CashDraft*>(section.state);
+        }
+        throw std::runtime_error("Missing Cash Control section");
+    };
+
+    assert(draw(4) == 4 && !setup::draft);
+    std::string rendered;
+    assert(draw(1, 1, &rendered) == 0 && setup::draft && !cash_settings().isolated);
+    draw(0, 1, &rendered);
+    assert(rendered.find("New Save Settings") != rendered.npos && rendered.find("Starting Cash") != rendered.npos);
+    assert(rendered.find("Cash Control") == rendered.npos && rendered.find("Start New Save") != rendered.npos);
+    assert(std::string_view(cash_settings().amount.data()) == "0");
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    assert(draw() == 0 && !setup::draft && !setup::approved);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    draw();
+    assert(draw(1) == 0 && setup::draft && cash_settings().isolated);
+    assert(std::string_view(cash_settings().amount.data()) == "720");
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    assert(draw() == 0 && !setup::draft && !setup::approved);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    draw();
+
+    struct OtherSettings { int32_t value = 0; };
+    static int released = 0;
+    static ImVec2 details_button;
+    static ImRect details_bounds;
+    static bool details_visible = false;
+    static bool outline_fits = false;
+    const DTNewSaveProvider other{
+        DT_NEW_SAVE_V1, sizeof(DTNewSaveProvider), "another_mod", "Another Mod",
+        +[](const wchar_t*) -> void* { return new OtherSettings; },
+        +[](void* draft, const DTNewSaveWidgets* ui) -> int32_t {
+            auto& settings = *static_cast<OtherSettings*>(draft);
+            ui->checkbox("Other mod setting", &settings.value);
+            details_visible = ui->begin_settings("Advanced setup", "Advanced setup") != 0;
+            if (details_visible) {
+                ui->text("Advanced configuration");
+                ui->end_settings();
+            } else {
+                const auto min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+                details_bounds = {min, max};
+                details_button = {(min.x + max.x) * .5f, (min.y + max.y) * .5f};
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride)) {
+                    const float outset = framework::gui::paper_button_outset();
+                    const auto* draw_list = ImGui::GetWindowDrawList();
+                    const auto clip_min = draw_list->GetClipRectMin(), clip_max = draw_list->GetClipRectMax();
+                    outline_fits = clip_min.x <= min.x - outset && clip_min.y <= min.y - outset &&
+                                   clip_max.x >= max.x + outset && clip_max.y >= max.y + outset;
+                }
+                ui->tooltip("Advanced setup tooltip");
+            }
+            return settings.value;
+        },
+        +[](void* draft) { ++released; delete static_cast<OtherSettings*>(draft); },
+        nullptr, nullptr
+    };
+    setup::registered.clear();
+    setup::discovery_complete = false;
+    assert(setup::runtime.register_section(&other, 200));
+    assert(setup::runtime.register_section(&other, 200));
+    assert(!setup::runtime.register_section(&other, 50));
+    assert(setup::registered.size() == 1);
+    setup::discovery_complete = true;
+    assert(draw(1) == 0 && setup::draft && setup::draft->sections.size() == 1);
+    draw(0, 0, &rendered);
+    assert(rendered.find("New Save Settings") != rendered.npos && rendered.find("Other mod setting") != rendered.npos);
+    assert(rendered.find("Starting Cash") == rendered.npos);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    assert(draw() == 0 && !setup::draft && !setup::approved && released == 1);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    draw();
+
+    setup::discovery_complete = false;
+    DTRegisterNewSaveSettings(&setup::runtime);
+    setup::sort_sections();
+    assert(setup::registered.size() == 2 && setup::registered.front().provider == cash);
+    setup::discovery_complete = true;
+    assert(draw(1) == 0 && setup::draft && setup::draft->sections.size() == 2);
+    draw(0, 0, &rendered);
+    assert(rendered.find("Cash Control") != rendered.npos && rendered.find("Another Mod") != rendered.npos);
+    assert(rendered.find("Other mod setting") != rendered.npos && rendered.find("Starting Cash") != rendered.npos);
+    assert(rendered.find("Advanced configuration") == rendered.npos);
+    const float original_delta = io.DeltaTime;
+    io.DeltaTime = .1f;
+    for (int frame = 0; frame < 10; ++frame) {
+        io.AddMousePosEvent(details_button.x, details_button.y);
+        draw();
+    }
+    io.DeltaTime = original_delta;
+    assert(outline_fits);
+    const auto& windows = ImGui::GetCurrentContext()->Windows;
+    const auto tooltip = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return window->Active && (window->Flags & ImGuiWindowFlags_Tooltip);
+    });
+    assert(tooltip != windows.end() && !(*tooltip)->Rect().Overlaps(details_bounds));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    draw();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    draw();
+    draw(0, 0, &rendered);
+    assert(details_visible && rendered.find("Advanced configuration") != rendered.npos);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    assert(draw() == 0 && setup::draft && !setup::approved);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    draw();
+    assert(!details_visible);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    assert(draw() == 0 && !setup::draft && !setup::approved && released == 2);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    draw();
+
+    assert(draw(1) == 0 && setup::draft);
+    std::strcpy(cash_settings().amount.data(), "-1");
+    auto& other_settings = *static_cast<OtherSettings*>(setup::draft->sections.back().state);
+    other_settings.value = 1;
+    assert(click_start() == 0 && setup::draft && !setup::approved);
+    std::strcpy(cash_settings().amount.data(), "194.75");
+    other_settings.value = 0;
+    assert(click_start() == 0 && setup::draft && !setup::approved);
+    other_settings.value = 1;
+    const auto first_id = cash_settings().wallet_id;
+    assert(click_start() == 1 && !setup::draft && setup::approved);
+    ImGui::DestroyContext();
+
+    save_records_ready = true;
+    original_apply = reinterpret_cast<void*>(+[](uintptr_t, uintptr_t state, uintptr_t, float, uintptr_t) {
+        const auto& range = *reinterpret_cast<const NativeRange*>(state + loaded_strings_offset);
+        assert(range.end - range.first == sizeof(NativeString));
+        const auto& row = *reinterpret_cast<const NativeString*>(range.first);
+        assert(std::string_view(row.data, row.size) == "other_mod:1:record");
+    });
+    original_site = reinterpret_cast<void*>(+[](uintptr_t site, uintptr_t, uintptr_t, uintptr_t) {
+        if (!terrain_record) return;
+        const std::array<NativeString, 2> rows{{{"other_mod:1:record", 18, {}},
+                                               {terrain_record->data(), terrain_record->size(), {}}}};
+        alignas(NativeRange) std::array<uint8_t, loaded_strings_offset + sizeof(NativeRange)> state{};
+        auto& range = *reinterpret_cast<NativeRange*>(state.data() + loaded_strings_offset);
+        const auto first = reinterpret_cast<uintptr_t>(rows.data());
+        range = {first, first + sizeof rows, first + sizeof rows};
+        apply_save(site, reinterpret_cast<uintptr_t>(state.data()), 0, 0.f, 0);
+        assert(range.first == first && range.end == first + sizeof rows);
+    });
+    const auto collect = +[](uintptr_t, uintptr_t, uintptr_t) { return true; };
+    original_collect[0] = original_collect[1] = reinterpret_cast<void*>(collect);
+    append_string = +[](NativeRange*, const NativeString* row) { collected_record.assign(row->data, row->size); };
+    TestSite world;
+    const auto save = [&](std::string_view payload) { return save_profile(&destination, payload.data(), payload.size()); };
+    const auto collect_terrain = [&] {
+        collected_record.clear();
+        assert(collect_save<0>(world.site(), 0, 0) && !collected_record.empty());
+        const std::string immediate = std::exchange(collected_record, {});
+        assert(collect_save<1>(world.site(), 0, 0) && collected_record == immediate);
+        return immediate;
+    };
+    static std::function<void()> load_world;
+    setup::original_run = reinterpret_cast<void*>(+[](uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+        uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+        uintptr_t, uintptr_t, uintptr_t) {
+        load_world();
+        return 1;
+    });
+    const auto launch = [&](const fs::path& map) {
+        const auto map_name = map.u8string();
+        const NativeString native{map_name.c_str(), map_name.size(), {}};
+        assert(setup::run_site(0, 0, reinterpret_cast<uintptr_t>(&native), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 1);
+    };
+    load_world = [&] {
+        const auto* extra = static_cast<OtherSettings*>(panel::launch_settings(other.module_id));
+        assert(extra && extra->value == 1);
+        world.open(workshop);
+        assert(session->save_cash && session->save_cash->wallet_id == first_id && !cash_control::take_new_save_cash());
+    };
+    launch(workshop);
+    assert(released == 3 && !panel::launch_settings(other.module_id) && !setup::approved);
+    assert(world.cash() == 194.75 && !session->saved_balance);
+    const auto first_save = collect_terrain();
+    assert(save("start = 1\ncredits = 210.25\nclasses = ['native']\n"));
+    assert(cash_control::read_cash(native_path(&destination)).legacy == 4500.25);
+
+    // Two fresh saves on the same map have independent cash. Continue ignores later map defaults.
+    const auto prepare_cash = [&](bool isolated, const char* amount) {
+        setup::approved = setup::Draft{0, workshop.lexically_normal(), {{cash, cash->begin(workshop.c_str())}}};
+        auto& draft = *static_cast<cash_control::CashDraft*>(setup::approved->sections.front().state);
+        draft.isolated = isolated;
+        std::strcpy(draft.amount.data(), amount);
+    };
+    prepare_cash(true, "800");
+    load_world = [&] {
+        assert(!panel::launch_settings(other.module_id));
+        world.open(workshop);
+    };
+    launch(workshop);
+    assert(world.cash() == 800 && session->key != "save/" + first_id);
+    const auto second_save = collect_terrain();
+    terrain_record = first_save;
+    world.open(workshop);
+    assert(world.cash() == 210.25 && session->key == "save/" + first_id);
+    terrain_record = second_save;
+    world.open(workshop);
+    assert(world.cash() == 800 && !session->saved_balance);
+
+    prepare_cash(false, "800");
+    launch(workshop);
+    assert(world.cash() == 4500.25 && session->mode == Mode::unmanaged);
+    terrain_record = collect_terrain();
+    world.open(workshop);
+    assert(world.cash() == 4500.25 && session->mode == Mode::unmanaged);
+    terrain_record = "cash_control:1:invalid";
+    world.open(workshop);
+    assert(session->mode == Mode::failed && !collect_save<0>(world.site(), 0, 0));
+    terrain_record.reset();
+    prepare_cash(true, "999");
+    load_world = [&] { assert(!cash_control::take_new_save_cash()); };
+    launch(ordinary_map);
+    assert(!setup::approved);
+    load_world = {};
+    setup::registered.clear();
+    setup::discovery_complete = false;
+    original_site = reinterpret_cast<void*>(+[](uintptr_t, uintptr_t, uintptr_t, uintptr_t) {});
+}
 
 fs::path make_map(const fs::path& sites, std::wstring_view name) {
     auto path = sites / name / name;
@@ -390,5 +693,8 @@ int wmain(int argc, wchar_t** argv) {
     game.memory[native_build::online_offset] = 1;
     game.open(port);
     assert(game.cash() == 4500.25 && api->balance_slot(game.site(), &balance) == CC_CASH_UNMANAGED && !balance);
-    std::puts("Map opt-in, isolated local and Workshop wallets, legacy metadata, native profile I/O, and recovery passed.");
+    original_write = reinterpret_cast<void*>(&test_write);
+    original_bytes = reinterpret_cast<void*>(&test_bytes);
+    test_new_save(subscribed_same_name, unconfigured, destination);
+    std::puts("New Save UI, local and Workshop defaults, per-save wallets, legacy wallets, native profile I/O, and recovery passed.");
 }

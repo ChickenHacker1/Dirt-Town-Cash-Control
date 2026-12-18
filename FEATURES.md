@@ -1,16 +1,15 @@
-# Cash Control 0.1.27 features and test checklist
-
-Use saved single-player test maps. Use a map without an existing wallet to test **Starting cash**. The starting amount is applied when that wallet is first created.
+# Cash Control 0.2.10 features and test checklist
 
 | Feature | How to test |
 | --- | --- |
-| **Opt in per map** | Open a saved map in the editor and click **Cash Control**. Check **Enable Cash Control for this map**, set a starting amount such as 1,500, and click **Save cash settings**. Load the map and check the new balance. Open an unconfigured map and check the player's regular profile balance. |
-| **Wallet persistence** | Earn a mission payout or spend money in the Shop. Save or leave the site normally, then reopen it and check that the new balance persisted. Change **Starting cash** and reopen the map to check that the existing wallet resumes at its saved balance. |
-| **Disable and re-enable** | Uncheck **Enable Cash Control for this map** and save the cash settings. Reload and check the regular profile balance. Re-enable it and check that the map's saved wallet returns. |
-| **Separate map wallets** | Enable Cash Control on two maps with different starting amounts. Change the balance on the first map and reopen the second. Check that each map keeps its own balance. |
-| **Paid Vehicles integration** | On a Cash Control map, buy a vehicle from the Forward Station Shop, deploy it, then sell it. Check both transactions against that map's balance. |
-| **Editor toolbar compatibility** | With both modules installed, open a saved map in the editor. Check that **Cash Control** and **Pricing** each appear once and that each opens its own panel. |
-| **Steam Workshop map settings** | On a map you own, click **Save cash settings** before publishing. Confirm that `# cash-control:` comments appear at the top of the map's `.toml`. Subscribe through Workshop on a test installation with Cash Control present and check that the subscribed map has its own wallet initialized from those comments. |
-| **Migration from an older release** | Open a local map that has a `<map>.cash-control.toml` companion. Check that its settings appear in the editor. Save once and check that the map's native `.toml` now carries those settings for its next Workshop update. |
+| **New save on an unconfigured map** | Choose **New** in the Site Register. Confirm isolation starts off and the amount shows zero. Enable isolation, enter 1,500, and start. Check the new balance. |
+| **Map defaults and player overrides** | Use the map editor to enable Cash Control and set starting cash to 1,500. Choose **New** and confirm both settings are prefilled. Enter a different amount and check the starting balance. Start another save with isolation off and check the global balance. |
+| **Cancel and validation** | Open the cash settings, enter a negative amount, and check that **Start New Save** is disabled. Use **Cancel**, the close button, or Esc to return to the register. Reopen the settings and confirm the authored values appear again. |
+| **Shared settings panel** | Install Cash Control and Dirt Town Shared GUI. Check that **New Save Settings** shows the cash controls. Add another participating mod and check that both sections share the dialog and that each section must pass validation before the shared Start button becomes available. |
+| **Independent saves and persistence** | Create two isolated saves on the same site with different starting cash. Earn or spend cash in the first save and leave normally. Continue both saves from the register and check their respective balances. Update the map's defaults and check that both saves still use their chosen accounts. |
+| **Older saves** | Continue a save from 0.1.27 on an opted-in map and check its existing map wallet. Continue an older save on an unconfigured map and check the global profile balance. |
+| **Paid Vehicles integration** | Buy and sell a vehicle from the Forward Station Shop on an isolated save. Check both transactions against that save's balance. Open the map editor and check that **Cash Control** and **Pricing** each appear once and open their own panels. |
+| **Steam Workshop map defaults** | Save cash settings in the map editor and confirm `# cash-control:` comments are present in the map's `.toml`. Publish the map and subscribe on another installation with Cash Control. Check that the authored values appear in the New Save dialog and can be adjusted. |
+| **Legacy map configuration** | Open a local map with a `<map>.cash-control.toml` companion. Check that its values prefill a new save. Save the settings in the map editor and confirm that the native `.toml` includes them for the next Workshop update. |
 
-Automated tests covered Workshop-style cached map files. A live Workshop publish and subscription round trip is still a manual test.
+Automated tests cover Workshop-style cached map files. A live Workshop publish and subscription round trip is a manual test.
